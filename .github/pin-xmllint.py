@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Pin conda-forge libxml2 packages for all supported platforms.
 
-Usage: pin-xmllint.py [--force] [version]
-
 Solves libxml2 (without ICU) on conda-forge across all 6 target platforms
 using py-rattler, writes conda-packages.json with URLs and SHA-256 digests,
 and updates version in pyproject.toml.
@@ -10,11 +8,11 @@ and updates version in pyproject.toml.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import pathlib
 import re
-import sys
 
 from rattler import BuildString, GenericVirtualPackage, PackageName, RepoDataRecord, Version, solve
 
@@ -54,13 +52,6 @@ def libxml2_version(records: list[RepoDataRecord]) -> Version:
     raise RuntimeError("Solved records did not contain libxml2")
 
 
-def read_current_version() -> str:
-    match = re.search(r'^version = "(.*)"$', PYPROJECT.read_text(encoding="utf-8"), flags=re.M)
-    if not match:
-        raise SystemExit("no version line in pyproject.toml")
-    return match.group(1)
-
-
 async def run(force: bool, requested_version: str | None) -> None:
     initial_spec = f"libxml2 =={requested_version}" if requested_version else "libxml2"
     solved: dict[str, list[RepoDataRecord]] = {}
@@ -80,8 +71,13 @@ async def run(force: bool, requested_version: str | None) -> None:
                 solved[subdir] = records
                 versions[subdir] = libxml2_version(records)
 
-    current = read_current_version()
-    if not force and str(target) == current and MANIFEST.exists():
+    pyproject = PYPROJECT.read_text(encoding="utf-8")
+    new_pyproject, count = re.subn(
+        r'^version = ".*"$', f'version = "{target}"', pyproject, count=1, flags=re.M
+    )
+    if count != 1:
+        raise SystemExit("no version line in pyproject.toml")
+    if not force and new_pyproject == pyproject and MANIFEST.exists():
         print(f"Already at libxml2 {target}")
         return
 
@@ -96,34 +92,17 @@ async def run(force: bool, requested_version: str | None) -> None:
         manifest[subdir] = entries
 
     MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-
-    text, count = re.subn(
-        r'^version = ".*"$',
-        f'version = "{target}"',
-        PYPROJECT.read_text(encoding="utf-8"),
-        count=1,
-        flags=re.M,
-    )
-    if count != 1:
-        raise SystemExit("no version line in pyproject.toml")
-    PYPROJECT.write_text(text, encoding="utf-8")
+    PYPROJECT.write_text(new_pyproject, encoding="utf-8")
     print(f"Pinned libxml2 {target} across {len(PLATFORMS)} platforms")
 
 
-def main(argv: list[str]) -> None:
-    force = False
-    args: list[str] = []
-    for arg in argv:
-        if arg == "--force":
-            force = True
-        elif arg.startswith("-"):
-            raise SystemExit(f"Usage: {sys.argv[0]} [--force] [version]")
-        else:
-            args.append(arg)
-    if len(args) > 1:
-        raise SystemExit(f"Usage: {sys.argv[0]} [--force] [version]")
-    asyncio.run(run(force, args[0] if args else None))
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--force", action="store_true", help="rewrite the pins even if libxml2 is unchanged")
+    parser.add_argument("version", nargs="?", help="libxml2 version to pin (default: the latest on every platform)")
+    args = parser.parse_args()
+    asyncio.run(run(args.force, args.version))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main()
