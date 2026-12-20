@@ -3,10 +3,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 import pathlib
 import platform
-import secrets
+import posixpath
 import shutil
 import sys
 import tarfile
@@ -80,50 +79,9 @@ def _download_verified(url: str, expected_sha256: str) -> bytes:
     with urllib.request.urlopen(req) as resp:
         data = resp.read()
     got = hashlib.sha256(data).hexdigest()
-    if not secrets.compare_digest(got, expected_sha256):
+    if got != expected_sha256:
         raise RuntimeError(f"SHA-256 mismatch for {url}: got {got}, expected {expected_sha256}")
     return data
-
-
-def _resolve_link_target(
-    dest_root: pathlib.Path,
-    src_rel: pathlib.PurePosixPath,
-    linkname: str,
-    is_symlink: bool,
-    links: dict[pathlib.PurePosixPath, tuple[str, bool]],
-) -> pathlib.Path:
-    root_resolved = dest_root.resolve()
-    current = src_rel
-    seen: set[pathlib.PurePosixPath] = set()
-    cur_link, cur_sym = linkname, is_symlink
-    while True:
-        if current in seen or len(seen) > 32:
-            raise RuntimeError(f"Symlink loop while extracting {src_rel}")
-        seen.add(current)
-        if cur_sym:
-            raw_target = pathlib.PurePosixPath(cur_link)
-            if raw_target.is_absolute():
-                raise RuntimeError(f"Unexpected absolute symlink in package: {src_rel} -> {cur_link}")
-            target_norm = pathlib.PurePosixPath(
-                os.path.normpath(str(current.parent / raw_target)).replace("\\", "/")
-            )
-        else:
-            target_norm = pathlib.PurePosixPath(
-                os.path.normpath(cur_link.removeprefix("./")).replace("\\", "/")
-            )
-        if target_norm.parts and target_norm.parts[0] == "..":
-            raise RuntimeError(f"Link escapes prefix root: {src_rel} -> {cur_link}")
-        candidate = dest_root.joinpath(*target_norm.parts)
-        if candidate.is_file():
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(root_resolved):
-                raise RuntimeError(f"Link escapes prefix root: {src_rel} -> {cur_link}")
-            return resolved
-        if target_norm in links:
-            current = target_norm
-            cur_link, cur_sym = links[target_norm]
-            continue
-        raise RuntimeError(f"Missing target {target_norm} for link {src_rel} -> {cur_link}")
 
 
 def _install_prefix(dest_root: pathlib.Path) -> None:
@@ -135,7 +93,7 @@ def _install_prefix(dest_root: pathlib.Path) -> None:
         shutil.rmtree(dest_root)
     dest_root.mkdir(parents=True, exist_ok=True)
 
-    links: dict[pathlib.PurePosixPath, tuple[str, bool]] = {}
+    symlinks: dict[pathlib.PurePosixPath, pathlib.PurePosixPath] = {}
     for entry in entries:
         url = entry["url"]
         print(f"=> downloading {url}...")
@@ -151,13 +109,14 @@ def _install_prefix(dest_root: pathlib.Path) -> None:
                 rel = pathlib.PurePosixPath(member.name.removeprefix("./"))
                 if not _keep_member(rel):
                     continue
-                if member.issym() or member.islnk():
-                    links[rel] = (member.linkname, member.issym())
+                if member.issym():
+                    target = pathlib.PurePosixPath(posixpath.normpath(rel.parent / member.linkname))
+                    if target.is_absolute() or target.parts[:1] == ("..",):
+                        raise RuntimeError(f"Symlink escapes the prefix: {rel} -> {member.linkname}")
+                    symlinks[rel] = target
                     continue
-                if not member.isfile():
-                    continue
-                fobj = tf.extractfile(member)
-                if fobj is None:
+                fobj = tf.extractfile(member)  # a hard link reads its target, always earlier in this archive
+                if fobj is None:  # directories and other members without data
                     continue
                 target = dest_root.joinpath(*rel.parts)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -165,14 +124,15 @@ def _install_prefix(dest_root: pathlib.Path) -> None:
                 if sys.platform != "win32":
                     target.chmod(0o755)
 
-    # Wheels do not preserve Unix symlinks, so materialize links as regular files.
-    for rel, (linkname, is_symlink) in sorted(links.items()):
-        src = _resolve_link_target(dest_root, rel, linkname, is_symlink, links)
-        dst = dest_root.joinpath(*rel.parts)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        if sys.platform != "win32":
-            dst.chmod(0o755)
+    # Wheels cannot hold symlinks, so copy each target, which may be in another package (libgomp.so.1)
+    for rel, target in symlinks.items():
+        seen = {rel}
+        while target in symlinks:  # a chain, like libfoo.so -> libfoo.so.1 -> libfoo.so.1.0
+            if target in seen:
+                raise RuntimeError(f"Symlink loop at {rel}")
+            seen.add(target)
+            target = symlinks[target]
+        shutil.copy2(dest_root.joinpath(*target.parts), dest_root.joinpath(*rel.parts))
 
 
 class BinaryDistribution(Distribution):
