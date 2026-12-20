@@ -26,11 +26,8 @@ VALUE_OPTS = frozenset(
 
 
 def find_xmllint() -> str:
-    override = os.getenv("XMLLINT_BIN")
-    if override:
-        return override
-    rel = pathlib.PurePosixPath("Library/bin/xmllint.exe" if sys.platform == "win32" else "bin/xmllint")
-    return str(pathlib.Path(__file__).resolve().parent.joinpath("_prefix", *rel.parts))
+    exe = "Library/bin/xmllint.exe" if sys.platform == "win32" else "bin/xmllint"
+    return os.getenv("XMLLINT_BIN") or str(pathlib.Path(__file__).resolve().parent / "_prefix" / exe)
 
 
 def run(argv: list[str]) -> int:
