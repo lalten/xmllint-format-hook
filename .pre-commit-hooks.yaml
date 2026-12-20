@@ -1,8 +1,8 @@
 - id: xmllint-format
   name: xmllint-format
   description: Format xml files with xmllint
-  entry: /run.sh
-  language: docker
+  entry: xmllint-format
+  language: python
   types: [xml]
   args:
     - --recover # Output any parsable portions of an invalid document.

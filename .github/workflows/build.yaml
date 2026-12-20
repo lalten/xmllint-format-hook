@@ -1,0 +1,175 @@
+name: Build
+
+# Tests the hook on Linux, macOS and Windows on pull requests and daily, and
+# merges Dependabot pull requests that pass. On main (daily, or started right
+# after a Dependabot merge) it also pins the latest conda-forge libxml2 release
+# available on every platform, and releases if the hook changed since the last
+# release. One workflow does it all because pushes made with GITHUB_TOKEN start
+# no other workflow runs.
+on:
+  pull_request:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  # A newer push supersedes a PR's run; on main, let runs finish so a release is never cut off
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write # keep the schedule enabled
+    outputs:
+      pinned: ${{ steps.pin.outputs.pinned }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # tags, to find the last release
+
+      - uses: actions/setup-python@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          python-version: "3.x"
+
+      - name: Pin the latest conda-forge libxml2 release
+        id: pin
+        if: github.ref == 'refs/heads/main'
+        run: |
+          pip install py-rattler
+          python3 .github/pin-xmllint.py
+          if ! git diff --quiet pyproject.toml conda-packages.json; then
+            echo "pinned=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The test and release jobs use exactly these pins
+      - if: steps.pin.outputs.pinned
+        uses: actions/upload-artifact@v7
+        with:
+          name: pinned
+          path: |
+            pyproject.toml
+            conda-packages.json
+
+      - name: Decide on a release
+        id: release
+        run: |
+          LAST=$(git describe --tags --abbrev=0)
+          if [ "${GITHUB_REF}" != refs/heads/main ] \
+            || git diff --quiet "${LAST}" -- .pre-commit-hooks.yaml pyproject.toml setup.py conda-packages.json xmllint_format; then
+            echo "No release: not on main, or the hook hasn't changed since ${LAST}"
+            exit 0
+          fi
+          # v<libxml2 version>, then v<libxml2 version>.1, .2, ... for later releases with the same libxml2
+          VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
+          TAG="v${VERSION}"
+          n=0
+          while git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; do
+            n=$((n + 1))
+            TAG="v${VERSION}.${n}"
+          done
+          echo "Releasing ${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      # GitHub disables schedules after 60 days without repository activity; re-enabling resets that
+      - name: Keep the schedule enabled
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/build.yaml/enable"
+
+  test:
+    needs: prepare
+    strategy:
+      fail-fast: false # see every platform's result
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - if: needs.prepare.outputs.pinned
+        uses: actions/download-artifact@v8
+        with:
+          name: pinned
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - name: Test
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }} # on Windows, pre-commit try-repo fails if the test repo is on another drive than the checkout
+        run: |
+          pip install . pre-commit
+          ./test/test.sh xmllint-format
+          ./test/e2e.sh
+
+  # The one check the main ruleset requires, so it needn't list every matrix job
+  required:
+    needs: [prepare, test]
+    if: always() # never skip, even if a dependency failed (that would otherwise skip this job)
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Fail if any dependency failed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+
+  merge-dependabot:
+    needs: required # the merge is blocked until the required check has passed
+    if: github.event_name == 'pull_request' && github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write # start the release run
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          gh pr merge --squash --delete-branch "${PR_URL}"
+          # The merge starts no run on main (GITHUB_TOKEN), so start the release run here
+          gh workflow run build.yaml --ref main
+
+  release:
+    needs: [prepare, test]
+    if: needs.prepare.outputs.tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      # Commit and tag as the GitHub App: unlike GITHUB_TOKEN, it can bypass the main ruleset
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+      - if: needs.prepare.outputs.pinned
+        uses: actions/download-artifact@v8
+        with:
+          name: pinned
+
+      - name: Commit, tag and publish the release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          sed -i "s/^\( *rev: \)v[0-9.]*$/\1${TAG}/" README.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Release ${TAG}"
+          git tag "${TAG}"
+          git push --atomic origin HEAD:main "${TAG}"
+          # A GitHub release, so the repository page shows it as the latest (not the old v1.0.0 release)
+          gh release create "${TAG}" --verify-tag --generate-notes --latest
