@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "xmllint-format-hook"
 # The libxml2 version, set by .github/pin-xmllint.py
-version = "2.15.3"
+version = "2.15.4"
 description = "Format XML files with xmllint"
 license = "MIT"
 requires-python = ">=3.10"
