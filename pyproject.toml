@@ -1,0 +1,19 @@
+[build-system]
+# Python 3.14+ has compression.zstd in stdlib; older Pythons use zstandard to unpack .conda archives
+requires = ["setuptools", "zstandard==0.25.0; python_version < '3.14'"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xmllint-format-hook"
+# The libxml2 version, set by .github/pin-xmllint.py
+version = "2.15.3"
+description = "Format XML files with xmllint"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+xmllint-format = "xmllint_format:main"
+
+[tool.setuptools.packages.find]
+include = ["xmllint_format*"]
