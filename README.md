@@ -10,7 +10,7 @@ Add this hook to your `.pre-commit-config.yaml` configuration:
 
 ```yaml
   - repo: https://github.com/lalten/xmllint-format-hook
-    rev: v2.15.4
+    rev: v2.15.4.1
     hooks:
       - id: xmllint-format
 ```
@@ -19,7 +19,7 @@ You can override the args being used by the hook. The following matches the defa
 
 ```yaml
   - repo: https://github.com/lalten/xmllint-format-hook
-    rev: v2.15.4
+    rev: v2.15.4.1
     hooks:
       - id: xmllint-format
         args:
